@@ -173,13 +173,17 @@ fn build_header_lines(username: &str) -> Vec<Line<'static>> {
     let name = if username.is_empty() {
         "@username".to_string()
     } else {
-        format!("{username}")
+        format!("@{username}")
     };
 
-    vec![Line::from(vec![
-        Span::styled(name, Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled("@GitHub", Style::default().add_modifier(Modifier::BOLD)),
-    ])]
+    vec![
+        Line::from(vec![
+            Span::styled(name, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled("Github", Style::default().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from("Contribution graph"),
+    ]
 }
 
 fn build_day_labels(width: u16, height: u16) -> Vec<Line<'static>> {
@@ -297,10 +301,10 @@ fn build_graph_lines(width: usize, height: u16, rows: &[Vec<Cell>]) -> Vec<Line<
             };
 
             for col in *col_start..*col_end {
-                if let Some(cell) = row.get(col).copied() {
-                    if cell.count >= best.count {
-                        best = cell;
-                    }
+                if let Some(cell) = row.get(col).copied()
+                    && cell.count >= best.count
+                {
+                    best = cell;
                 }
             }
 
