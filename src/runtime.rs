@@ -1,6 +1,6 @@
 use std::{env, sync::mpsc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use reqwest::Client;
 use tokio::time;
@@ -21,13 +21,16 @@ enum RefreshMessage {
 }
 
 pub async fn run() -> Result<()> {
-    let token =
-        env::var("GITHUB_TOKEN").context("GITHUB_TOKEN is not set; set it to a GitHub token")?;
+    let token = read_github_token()?;
 
     let client = Client::builder()
         .user_agent("rghgraph")
         .build()
         .context("failed to build HTTP client")?;
+
+    fetch_app(&client, &token)
+        .await
+        .map_err(|error| initial_fetch_error(&error.to_string()))?;
 
     let (tx, rx) = mpsc::channel::<RefreshMessage>();
 
@@ -94,5 +97,44 @@ async fn refresh_loop(client: Client, token: String, tx: mpsc::Sender<RefreshMes
         }
 
         time::sleep(REFRESH_INTERVAL).await;
+    }
+}
+
+fn read_github_token() -> Result<String> {
+    let token = env::var("GITHUB_TOKEN")
+        .context("GITHUB_TOKEN is not set. Set it to a valid GitHub personal access token.")?;
+
+    if token.trim().is_empty() {
+        bail!("GITHUB_TOKEN is empty. Provide a non-empty GitHub personal access token.");
+    }
+
+    Ok(token)
+}
+
+fn initial_fetch_error(error: &str) -> anyhow::Error {
+    let lower = error.to_ascii_lowercase();
+
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("bad credentials")
+        || lower.contains("requires authentication")
+    {
+        anyhow!(
+            "Failed to authenticate with GitHub.\n\
+             The provided GITHUB_TOKEN may be invalid, expired, or missing required access.\n\
+             Original error: {error}"
+        )
+    } else if lower.contains("graphql error") {
+        anyhow!(
+            "GitHub rejected the initial GraphQL request.\n\
+             Check whether GITHUB_TOKEN is valid and has the required permissions.\n\
+             Original error: {error}"
+        )
+    } else {
+        anyhow!(
+            "Failed to fetch contribution data before starting the TUI.\n\
+             This may be caused by an invalid token, missing token permissions, network issues, or a GitHub API problem.\n\
+             Original error: {error}"
+        )
     }
 }
