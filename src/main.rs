@@ -1,13 +1,14 @@
 use std::{
     cmp, env,
     io::{self, Stdout},
+    sync::mpsc,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -15,16 +16,19 @@ use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::time;
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const GRAPHQL_URL: &str = "https://api.github.com/graphql";
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const DRAW_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Deserialize)]
 struct GraphQlResponse {
@@ -82,9 +86,16 @@ struct Cell {
     color: Color,
 }
 
+#[derive(Clone, Debug)]
 struct App {
     username: String,
     rows: Vec<Vec<Cell>>,
+}
+
+#[derive(Debug)]
+struct UiState {
+    app: App,
+    error: Option<String>,
 }
 
 struct TerminalGuard {
@@ -114,15 +125,96 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn main() -> Result<()> {
-    let app = fetch_app().context("failed to load GitHub contribution graph")?;
-    run(app)
+enum RefreshMessage {
+    App(App),
+    Error(String),
 }
 
-fn fetch_app() -> Result<App> {
+#[tokio::main]
+async fn main() -> Result<()> {
+    run().await
+}
+
+async fn run() -> Result<()> {
     let token =
         env::var("GITHUB_TOKEN").context("GITHUB_TOKEN is not set; set it to a GitHub token")?;
 
+    let client = Client::builder()
+        .user_agent("rghgraph")
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let (tx, rx) = mpsc::channel::<RefreshMessage>();
+
+    {
+        let tx = tx.clone();
+        let client = client.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            refresh_loop(client, token, tx).await;
+        });
+    }
+
+    let mut state = UiState {
+        app: empty_app(),
+        error: None,
+    };
+
+    let mut guard = TerminalGuard::new()?;
+    let mut ticker = time::interval(DRAW_INTERVAL);
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                RefreshMessage::App(app) => {
+                    state.app = app;
+                    state.error = None;
+                }
+                RefreshMessage::Error(error) => {
+                    state.error = Some(error);
+                }
+            }
+        }
+
+        guard
+            .terminal_mut()
+            .draw(|frame| draw(frame, &state))
+            .context("failed to draw UI")?;
+
+        ticker.tick().await;
+
+        if event::poll(Duration::from_millis(1)).context("failed to poll terminal events")? {
+            if let Event::Key(key) = event::read().context("failed to read terminal event")? {
+                if key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn refresh_loop(client: Client, token: String, tx: mpsc::Sender<RefreshMessage>) {
+    loop {
+        let message = match fetch_app(&client, &token).await {
+            Ok(app) => RefreshMessage::App(app),
+            Err(error) => RefreshMessage::Error(format!("{error:#}")),
+        };
+
+        if tx.send(message).is_err() {
+            break;
+        }
+
+        time::sleep(REFRESH_INTERVAL).await;
+    }
+}
+
+async fn fetch_app(client: &Client, token: &str) -> Result<App> {
     let now = Local::now();
     let from = (now - chrono::Duration::days(365))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -149,11 +241,6 @@ fn fetch_app() -> Result<App> {
         }
     "#;
 
-    let client = Client::builder()
-        .user_agent("rghgraph")
-        .build()
-        .context("failed to build HTTP client")?;
-
     let response = client
         .post(GRAPHQL_URL)
         .bearer_auth(token)
@@ -165,12 +252,14 @@ fn fetch_app() -> Result<App> {
             }
         }))
         .send()
+        .await
         .context("failed to call GitHub GraphQL API")?
         .error_for_status()
         .context("GitHub API returned an error status")?;
 
     let payload: GraphQlResponse = response
         .json()
+        .await
         .context("failed to parse GitHub GraphQL response")?;
 
     if let Some(errors) = payload.errors {
@@ -199,6 +288,7 @@ fn fetch_app() -> Result<App> {
 
     let empty_color = parse_hex_color(&fallback_palette[0]).unwrap_or(Color::DarkGray);
     let mut rows = vec![Vec::new(); 7];
+
     for week in calendar.weeks {
         let mut week_cells = [Cell {
             count: 0,
@@ -228,74 +318,31 @@ fn fetch_app() -> Result<App> {
     })
 }
 
-fn weekday_to_row(weekday: u8) -> usize {
-    match weekday {
-        1 => 0,
-        2 => 1,
-        3 => 2,
-        4 => 3,
-        5 => 4,
-        6 => 5,
-        0 => 6,
-        _ => 6,
+fn empty_app() -> App {
+    let rows = (0..7)
+        .map(|_| {
+            vec![
+                Cell {
+                    count: 0,
+                    color: Color::DarkGray,
+                };
+                53
+            ]
+        })
+        .collect();
+
+    App {
+        username: String::new(),
+        rows,
     }
 }
 
-fn parse_hex_color(input: &str) -> Option<Color> {
-    let hex = input.strip_prefix('#').unwrap_or(input);
-    if hex.len() != 6 {
-        return None;
-    }
-
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some(Color::Rgb(r, g, b))
-}
-
-fn color_from_palette(count: u32, palette: &[String]) -> Option<Color> {
-    if palette.is_empty() {
-        return None;
-    }
-
-    if count == 0 {
-        return parse_hex_color(&palette[0]);
-    }
-
-    let last = palette.len().saturating_sub(1);
-    let index = cmp::min(
-        1 + (count > 3) as usize + (count > 7) as usize + (count > 12) as usize,
-        last,
-    );
-    parse_hex_color(&palette[index])
-}
-
-fn run(app: App) -> Result<()> {
-    let mut guard = TerminalGuard::new()?;
-
-    loop {
-        guard
-            .terminal_mut()
-            .draw(|frame| draw(frame, &app))
-            .context("failed to draw UI")?;
-
-        if event::poll(Duration::from_millis(200)).context("failed to poll terminal events")? {
-            if let Event::Key(key) = event::read().context("failed to read terminal event")? {
-                if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn draw(frame: &mut ratatui::Frame, app: &App) {
+fn draw(frame: &mut ratatui::Frame, state: &UiState) {
     let area = frame.size();
+    draw_app(frame, area, &state.app);
+}
+
+fn draw_app(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     let cols = app.rows.iter().map(|row| row.len()).max().unwrap_or(0);
 
     let cell_width = if area.width as usize >= cols.saturating_mul(3) + 4 {
@@ -312,6 +359,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     } else {
         cmp::max(1, cmp::min(cols, graph_width / cell_width.max(1)))
     };
+
     let content_width = (4 + render_cols.saturating_mul(cell_width)) as u16;
     let content_height = 10u16;
 
@@ -333,14 +381,18 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         ])
         .split(vertical[1]);
 
-    let title = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!("@{}", app.username),
-            Style::default().add_modifier(ratatui::style::Modifier::BOLD),
-        ),
-        Span::raw(" GitHub Contribution Graph"),
-    ]))
-    .alignment(Alignment::Center);
+    let title = if app.username.is_empty() {
+        Paragraph::new(Line::from("GitHub Contribution Graph")).alignment(Alignment::Center)
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("@{}", app.username),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" GitHub Contribution Graph"),
+        ]))
+        .alignment(Alignment::Center)
+    };
     frame.render_widget(title, rows[0]);
 
     let horizontal = Layout::default()
@@ -386,6 +438,7 @@ fn build_graph_lines(width: usize, rows: &[Vec<Cell>]) -> Vec<Line<'static>> {
     } else {
         1
     };
+
     let render_cols = cmp::max(1, cmp::min(cols, width / cell_width.max(1)));
     let bucket_size = ((cols as f32) / (render_cols as f32)).ceil() as usize;
 
@@ -436,4 +489,46 @@ fn build_graph_lines(width: usize, rows: &[Vec<Cell>]) -> Vec<Line<'static>> {
             Line::from(spans)
         })
         .collect()
+}
+
+fn weekday_to_row(weekday: u8) -> usize {
+    match weekday {
+        1 => 0,
+        2 => 1,
+        3 => 2,
+        4 => 3,
+        5 => 4,
+        6 => 5,
+        0 => 6,
+        _ => 6,
+    }
+}
+
+fn parse_hex_color(input: &str) -> Option<Color> {
+    let hex = input.strip_prefix('#').unwrap_or(input);
+    if hex.len() != 6 {
+        return None;
+    }
+
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+fn color_from_palette(count: u32, palette: &[String]) -> Option<Color> {
+    if palette.is_empty() {
+        return None;
+    }
+
+    if count == 0 {
+        return parse_hex_color(&palette[0]);
+    }
+
+    let last = palette.len().saturating_sub(1);
+    let index = cmp::min(
+        1 + (count > 3) as usize + (count > 7) as usize + (count > 12) as usize,
+        last,
+    );
+    parse_hex_color(&palette[index])
 }
