@@ -12,7 +12,7 @@ use crate::{
     ui::draw,
 };
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DRAW_INTERVAL: Duration = Duration::from_millis(250);
 
 enum RefreshMessage {
